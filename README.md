@@ -1,0 +1,84 @@
+# Before You Post
+
+An AI photo privacy auditor. Upload a photo, see what it gives away (ID cards, addresses, passwords, license plates, faces…), choose what to black out, and download a sanitized copy.
+
+See [PROJECT.md](PROJECT.md) for the full product brief.
+
+## Setup
+
+Requires Node.js 24+ (the backend runs TypeScript directly with Node's built-in type stripping).
+
+```sh
+npm install
+cp backend/.env.example backend/.env   # then set OPENAI_API_KEY
+npm run dev
+```
+
+Open http://localhost:5173. The header shows **Backend connected** when the API is reachable.
+
+Try it with [samples/fictional-desk.png](samples/fictional-desk.png). Every detail in it is made up.
+
+### Environment variables (`backend/.env`)
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `OPENAI_API_KEY` | yes, for analysis | — | OpenAI key. Without it the server still starts, and `/api/analyze` returns 503. |
+| `OPENAI_MODEL` | no | `gpt-5.5` | Any OpenAI model that accepts images and supports structured outputs. |
+| `PORT` | no | `8787` | Backend port. The Vite proxy expects 8787. |
+
+`.env` files are git-ignored; only `.env.example` is committed.
+
+## Commands (run from the repo root)
+
+| Command | What it does |
+|---|---|
+| `npm run dev` | Starts the backend (:8787, auto-restarts on change) and the frontend (:5173) together |
+| `npm run typecheck` | `tsc` for both apps |
+| `npm run build` | Type-checks the backend and builds the frontend into `frontend/dist` |
+| `npm test` | Unit tests for both apps (`node --test`) |
+
+No linter is configured.
+
+## Architecture
+
+```
+frontend/  React + Vite + Tailwind (the browser)
+  src/image.ts     checks the file (type, size, decodes, ≤50 MP), rotates it upright,
+                   and makes the AI copy: a fresh JPEG, ≤2048 px, with no metadata
+  src/App.tsx      upload, consent, analyze call, selection state, before/after view, export
+  src/Findings.tsx bounding-box overlay and findings list
+  src/redact.ts    box → pixel conversion (padding, clamping), opaque canvas redaction, export
+backend/   Fastify + OpenAI SDK + Zod
+  src/app.ts       GET /api/health, POST /api/analyze, auditor instructions, error handling
+  src/schema.ts    Zod schemas for findings and bounding boxes, image payload checks
+  src/index.ts     loads config and starts the server
+samples/   test image with fictional details
+```
+
+**Flow:**
+1. The browser decodes the photo upright and keeps the full-resolution pixels in memory.
+2. With the user's consent, it sends only the metadata-free copy to `POST /api/analyze` as `{ image: dataUrl }`.
+3. The backend checks the bytes (real JPEG/PNG, ≤10 MB) and asks OpenAI for structured findings.
+4. The backend validates every bounding box (`[left, top, right, bottom]`, 0–1, ordered), drops invalid ones and returns `{ risks: [...] }`.
+5. The browser draws the boxes and lets the user select findings or draw their own regions.
+6. The browser paints opaque black rectangles onto a full-resolution canvas and exports a newly encoded PNG or JPEG.
+
+**Security properties:**
+- The OpenAI key exists only in the backend. Nothing in the frontend build references it.
+- Photos are not saved anywhere. Request logging is off, and errors log only the HTTP status and error type.
+- EXIF, GPS and camera data are removed before upload and are not in the download, because both are freshly re-encoded from a canvas.
+- Redaction changes the exported pixels (opaque fill, no blur), not just a CSS overlay.
+- The model is told that text in the image is untrusted. In testing, an "ignore previous instructions" note in the sample was reported as a risk, not obeyed.
+- The model is told not to repeat sensitive values, identify people or guess exact locations.
+
+## Known limitations
+
+- **The AI can miss things, and its boxes are approximate.** Always review the result. Padding (default 1%) and hand-drawn regions help cover the gaps.
+- The AI sees a copy capped at 2048 px, so very small text in large photos may be missed.
+- JPEG and PNG only. **HEIC (the iPhone default) is not supported**, so convert or export as JPEG first. Limits: 10 MB per file and 50 megapixels.
+- The photo's metadata is removed but not shown to the user (no exifr report yet).
+- Hand-drawn regions can't be moved or resized; deselect one to stop redacting it.
+- No authentication or rate limiting. Anyone who can reach the backend can use your OpenAI quota, so keep it on localhost.
+- Photos are sent to OpenAI and fall under OpenAI's API data policies.
+- Analysis takes about 10–30 seconds. The backend allows 50 s per attempt with one retry, and the browser gives up after 120 s.
+- Tested end to end in Chrome only. Safari and Firefox are untested, and Safari's canvas size limits may break very large exports.
