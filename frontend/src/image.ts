@@ -1,7 +1,8 @@
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
 /** Decoded pixel cap: a small, highly compressed file can still decode to gigabytes of memory. */
 export const MAX_PIXELS = 50_000_000;
-const MAX_AI_SIDE = 2048;
+// Boxes were placed most accurately at ≤1536 px in testing; 1600–1800 px copies drifted on small items.
+const MAX_AI_SIDE = 1536;
 const ACCEPTED: Record<string, string> = { 'image/jpeg': 'jpe?g', 'image/png': 'png' };
 
 export interface LoadedImage {
@@ -11,7 +12,7 @@ export interface LoadedImage {
   /** Dimensions after EXIF orientation is applied. */
   width: number;
   height: number;
-  /** Orientation-normalized, metadata-free JPEG re-encoded via canvas; this is what gets sent to the AI. */
+  /** Orientation-normalized, metadata-free JPEG (≤1536 px, same aspect ratio) re-encoded via canvas; this is what gets sent to the AI. */
   processed: Blob;
   /** Full-resolution, orientation-normalized pixels; the redaction source. Never drawn on directly. */
   bitmap: ImageBitmap;

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { APIConnectionTimeoutError } from 'openai';
 import { buildApp } from './app.ts';
-import { Risk, normalizeBbox, parseImagePayload } from './schema.ts';
+import { Risk, imageSize, normalizeBbox, parseImagePayload } from './schema.ts';
 
 const PNG_1PX = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 const risk = (bbox: number[]) => ({
@@ -103,4 +103,32 @@ test('provider timeout returns 504', async () => {
   const res = await analyze(app, PNG_1PX);
   assert.equal(res.statusCode, 504);
   assert.match(res.json().error, /timed out/);
+});
+
+/** PNG signature + IHDR with the given size; enough for the magic-byte and size checks. */
+const fakePng = (w: number, h: number) => {
+  const b = Buffer.alloc(33); Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b); b.write('IHDR', 12);
+  b.writeUInt32BE(w, 16); b.writeUInt32BE(h, 20); return b.toString('base64');
+};
+
+test('imageSize reads PNG and JPEG headers', () => {
+  assert.deepEqual(imageSize(Buffer.from(fakePng(1536, 1024), 'base64')), { width: 1536, height: 1024 });
+  // SOI, an APP0 segment to skip, then SOF0 with height 600, width 800
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x02, 0x58, 0x03, 0x20, 0x03, 0, 0, 0, 0, 0]);
+  assert.deepEqual(imageSize(jpeg), { width: 800, height: 600 });
+  assert.equal(imageSize(Buffer.from([0xff, 0xd8, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0])), null); // no frame header
+  assert.ok('error' in parseImagePayload(Buffer.from([0xff, 0xd8, 0xff, 0x00]).toString('base64')));
+});
+
+test('converts pixel boxes to fractions, clamps them and rejects zero-area boxes', async () => {
+  const seen: any[] = [];
+  const app = buildApp(fakeClient(async (p: any) => { seen.push(p); return { output_parsed: { risks: [
+    risk([100, 50, 300, 150]), // inside: converted
+    risk([1500, 900, 1620, 1100]), // overshoots the bottom-right corner: clamped to the edge
+    risk([400, 400, 400, 500]), // zero width: dropped
+  ] } }; }), 'm');
+  const { risks } = (await analyze(app, fakePng(1600, 1000))).json();
+  assert.deepEqual(risks.map((r: any) => r.bbox), [[0.0625, 0.05, 0.1875, 0.15], [0.9375, 0.9, 1, 1]]);
+  assert.match(seen[0].input[0].content[0].text, /1600 x 1000 pixels/);
+  assert.equal(seen[0].input[0].content[1].detail, 'original');
 });

@@ -1,10 +1,25 @@
-import { useEffect, useRef, useState, type DragEvent, type PointerEvent } from 'react';
+import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type PointerEvent } from 'react';
+import { moveBox, resizeBox, sameBox, type Handle } from './boxes.ts';
 import type { AnalyzeResponse, Finding as Risk } from '../../backend/src/schema.ts';
-import { FindingList, RiskOverlay } from './Findings.tsx';
+import { FindingList, RiskOverlay, isManual } from './Findings.tsx';
 import { MAX_FILE_BYTES, blobToDataUrl, disposeImage, formatBytes, loadImage, type LoadedImage } from './image.ts';
-import { DEFAULT_PADDING, drawRedacted, exportCanvas, type Bbox } from './redact.ts';
+import {
+  DEFAULT_PADDING, DEFAULT_STRENGTH, METHODS, METHOD_IDS, drawRedacted, exportCanvas,
+  type Bbox, type RedactionMethod, type Strength,
+} from './redact.ts';
 
 type BackendStatus = 'checking' | 'connected' | 'disconnected';
+
+/** Everything box editing can change, so one undo step can restore it. */
+interface Snapshot { edits: Record<string, Bbox>; manual: Risk[]; dismissed: Set<string>; selected: Set<string> }
+
+/** In-progress pointer gesture on the image. Coordinates are normalized to the displayed image, never screen pixels. */
+type Gesture =
+  | { kind: 'draw'; start: [number, number]; screen: [number, number]; dragging: boolean }
+  | { kind: 'edit'; id: string; handle: Handle | 'move'; start: [number, number]; screen: [number, number]; dragging: boolean; box: Bbox; before: Snapshot; moved: boolean };
+
+/** Pointer travel (CSS px) before a press counts as a drag rather than a click. */
+const DRAG_THRESHOLD = 5;
 
 type Analysis =
   | { state: 'idle' }
@@ -37,19 +52,37 @@ export default function App() {
   const [manual, setManual] = useState<Risk[]>([]);
   const [draft, setDraft] = useState<Bbox | null>(null);
   // Ref, not state: pointer events can arrive before React re-renders, and a stale start point drops the region.
-  const drawStart = useRef<[number, number] | null>(null);
+  const gesture = useRef<Gesture | null>(null);
+  /** User-adjusted boxes by finding id. The AI's (or first-drawn) box stays untouched, so Reset box can restore it. */
+  const [edits, setEdits] = useState<Record<string, Bbox>>({});
+  /** AI findings the user marked as wrong; hidden and never redacted. */
+  const [dismissed, setDismissed] = useState<Set<string>>(new Set());
+  /** The box being edited (handles shown). */
+  const [focus, setFocus] = useState<string | null>(null);
+  const [history, setHistory] = useState<Snapshot[]>([]);
   const [padding, setPadding] = useState(DEFAULT_PADDING);
   const [format, setFormat] = useState<'image/png' | 'image/jpeg'>('image/png');
   const sanitizedCanvas = useRef<HTMLCanvasElement>(null);
   const [saved, setSaved] = useState(false);
-  const risks = analysis.state === 'done' ? [...analysis.risks, ...manual] : [];
-  const redactBoxes = risks.filter((r) => selected.has(r.id)).map((r) => r.bbox as Bbox);
+  const risks = (analysis.state === 'done' ? [...analysis.risks, ...manual] : [])
+    .filter((r) => !dismissed.has(r.id))
+    .map((r) => (edits[r.id] ? { ...r, bbox: edits[r.id] } : r));
+  const edited = new Set(Object.keys(edits));
+  const [defaultMethod, setDefaultMethod] = useState<RedactionMethod>('blackout');
+  /** Per-finding method choices. Cleared whenever findings change, since ids are reused across analyses. */
+  const [methodOverrides, setMethodOverrides] = useState<Record<string, RedactionMethod>>({});
+  const [strength, setStrength] = useState<Strength>(DEFAULT_STRENGTH);
+  // High-risk findings stay opaque unless the user changes that finding on purpose.
+  const methodFor = (r: Risk): RedactionMethod => methodOverrides[r.id] ?? (r.severity === 'high' ? 'blackout' : defaultMethod);
+  const redactions = risks.filter((r) => selected.has(r.id)).map((r) => ({ bbox: r.bbox as Bbox, method: methodFor(r) }));
+  const weakOnHighRisk = risks.filter((r) => selected.has(r.id) && r.severity === 'high' && !METHODS[methodFor(r)].opaque).length;
+  const usesMethod = (m: RedactionMethod) => redactions.some((x) => x.method === m);
 
-  // Re-render the sanitized copy from the untouched original whenever the selection or padding changes.
-  const redactKey = JSON.stringify(redactBoxes);
+  // Re-render the sanitized copy from the untouched original whenever any redaction setting changes.
+  const redactKey = JSON.stringify([redactions, padding, strength]);
   useEffect(() => {
-    if (image && sanitizedCanvas.current) drawRedacted(sanitizedCanvas.current, image.bitmap, redactBoxes, padding);
-  }, [image, redactKey, padding, analysis.state]);
+    if (image && sanitizedCanvas.current) drawRedacted(sanitizedCanvas.current, image.bitmap, redactions, padding, strength);
+  }, [image, redactKey, analysis.state]);
 
   function toggle(id: string) {
     setSelected((prev) => {
@@ -77,7 +110,8 @@ export default function App() {
       if (image) disposeImage(image);
       setImage(next);
       setAnalysis({ state: 'idle' });
-      setManual([]);
+      clearEditing();
+      setMethodOverrides({});
       setConsent(false); // consent is per photo
     } catch (e) {
       if (id === loadId.current) setError((e as Error).message);
@@ -93,8 +127,16 @@ export default function App() {
     setImage(null);
     setError('');
     setAnalysis({ state: 'idle' });
-    setManual([]);
+    clearEditing();
     setConsent(false);
+  }
+
+  function clearEditing() {
+    setManual([]);
+    setEdits({});
+    setDismissed(new Set());
+    setFocus(null);
+    setHistory([]);
   }
 
   async function analyze() {
@@ -122,6 +164,12 @@ export default function App() {
       if (!isCurrent()) return;
       const { risks } = data as AnalyzeResponse;
       setAnalysis({ state: 'done', risks });
+      // AI ids are reused across analyses, so per-finding choices and box edits only survive for the user's own regions.
+      setMethodOverrides((o) => Object.fromEntries(Object.entries(o).filter(([id]) => isManual(id))));
+      setEdits((e) => Object.fromEntries(Object.entries(e).filter(([id]) => isManual(id))));
+      setDismissed(new Set());
+      setFocus(null);
+      setHistory([]);
       // Pre-select high and medium; low-risk clues and unusually large boxes are listed for review instead.
       setSelected(new Set([...risks.filter((r) => r.severity !== 'low' && !r.largeArea), ...manual].map((r) => r.id)));
     } catch (e) {
@@ -136,8 +184,79 @@ export default function App() {
   }
 
   function resetRedactions() {
+    checkpoint();
     setSelected(new Set());
     setManual([]);
+    setEdits({});
+    setDismissed(new Set());
+    setMethodOverrides({});
+    setFocus(null);
+  }
+
+  // ---- undo ----
+  const snapshot = (): Snapshot => ({ edits, manual, dismissed, selected });
+  const checkpoint = (snap = snapshot()) => setHistory((h) => [...h.slice(-49), snap]);
+  function undo() {
+    const last = history.at(-1);
+    if (!last) return;
+    setHistory((h) => h.slice(0, -1));
+    setEdits(last.edits);
+    setManual(last.manual);
+    setDismissed(last.dismissed);
+    setSelected(last.selected);
+  }
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && !(e.target as HTMLElement).closest('input, textarea, select')) {
+        e.preventDefault();
+        undo();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  // ---- box editing (no AI request: everything below only changes local state) ----
+  function setBox(id: string, box: Bbox) {
+    setEdits((e) => ({ ...e, [id]: box }));
+  }
+  function resetBox(id: string) {
+    checkpoint();
+    setEdits(({ [id]: _, ...rest }) => rest);
+  }
+  function removeFinding(id: string) {
+    checkpoint();
+    if (isManual(id)) setManual((m) => m.filter((r) => r.id !== id));
+    else setDismissed((d) => new Set(d).add(id));
+    setSelected((s) => { const next = new Set(s); next.delete(id); return next; });
+    if (focus === id) setFocus(null);
+  }
+  /** Select a finding's box. Never moves the page: at most the findings list scrolls inside its own box. */
+  function focusFinding(id: string) {
+    setFocus(id);
+    const row = document.getElementById(`row-${id}`), list = row?.closest<HTMLElement>('[data-findings-scroll]');
+    if (!row || !list) return;
+    const r = row.getBoundingClientRect(), l = list.getBoundingClientRect();
+    if (r.top < l.top) list.scrollTop -= l.top - r.top;
+    else if (r.bottom > l.bottom) list.scrollTop += Math.min(r.bottom - l.bottom, r.top - l.top);
+  }
+  /** Explicit navigation to a finding's details: the only place that may scroll the page. */
+  function viewDetails(id: string) {
+    focusFinding(id);
+    document.getElementById(`row-${id}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+  function onBoxKey(id: string, e: KeyboardEvent<HTMLButtonElement>) {
+    const step = e.shiftKey ? 0.05 : 0.005;
+    const d = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
+    const r = risks.find((x) => x.id === id);
+    if (d && r) {
+      e.preventDefault();
+      checkpoint();
+      setBox(id, moveBox(r.bbox as Bbox, d[0], d[1]));
+    } else if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      removeFinding(id);
+    } else if (e.key === 'Escape') setFocus(null);
   }
 
   async function download() {
@@ -152,39 +271,74 @@ export default function App() {
     setTimeout(() => setSaved(false), 2000);
   }
 
-  // Drag on the original image to add a manual redaction region.
+  // One pointer handler on the image wrapper: drag a box to move it, a handle to resize it, or empty space to draw a region.
+  // Mouse, pen and touch all arrive as pointer events. Coordinates are fractions of the displayed image (the wrapper),
+  // so they hold at any window size or image resolution.
   const canDraw = analysis.state === 'done';
   function pointAt(e: PointerEvent<HTMLDivElement>): [number, number] {
     const r = e.currentTarget.getBoundingClientRect();
     return [Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))];
   }
-  function dragBox(e: PointerEvent<HTMLDivElement>): Bbox | null {
-    if (!drawStart.current) return null;
-    const [x, y] = pointAt(e);
-    const [sx, sy] = drawStart.current;
+  function drawBox(g: Gesture & { kind: 'draw' }, [x, y]: [number, number]): Bbox {
+    const [sx, sy] = g.start;
     return [Math.min(x, sx), Math.min(y, sy), Math.max(x, sx), Math.max(y, sy)];
   }
-  function onDrawStart(e: PointerEvent<HTMLDivElement>) {
+  function onPointerDown(e: PointerEvent<HTMLDivElement>) {
     if (!canDraw || e.button !== 0) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    drawStart.current = pointAt(e);
-    setDraft(dragBox(e));
+    const target = e.target as HTMLElement;
+    const id = target.closest<HTMLElement>('[data-box]')?.dataset.box;
+    const r = id ? risks.find((x) => x.id === id) : undefined;
+    e.currentTarget.setPointerCapture(e.pointerId); // keep receiving moves even if the pointer leaves the box or image
+    e.preventDefault(); // no native image drag, text selection or focus scroll while editing
+    const at = { start: pointAt(e), screen: [e.clientX, e.clientY] as [number, number], dragging: false };
+    if (r) {
+      const handle = (target.closest<HTMLElement>('[data-handle]')?.dataset.handle as Handle | undefined) ?? 'move';
+      gesture.current = { kind: 'edit', id: r.id, handle, ...at, box: r.bbox as Bbox, before: snapshot(), moved: false };
+      focusFinding(r.id);
+      (target.closest('[data-box]') as HTMLElement).focus({ preventScroll: true });
+    } else {
+      gesture.current = { kind: 'draw', ...at };
+    }
   }
-  function onDrawMove(e: PointerEvent<HTMLDivElement>) {
-    const box = dragBox(e);
-    if (box) setDraft(box);
+  function onPointerMove(e: PointerEvent<HTMLDivElement>) {
+    const g = gesture.current;
+    if (!g) return;
+    // Below the threshold it's still a click: small jitter must not nudge a box or start a region.
+    if (!g.dragging && Math.hypot(e.clientX - g.screen[0], e.clientY - g.screen[1]) < DRAG_THRESHOLD) return;
+    g.dragging = true;
+    const p = pointAt(e);
+    if (g.kind === 'draw') return setDraft(drawBox(g, p));
+    const dx = p[0] - g.start[0], dy = p[1] - g.start[1];
+    const next = g.handle === 'move' ? moveBox(g.box, dx, dy) : resizeBox(g.box, g.handle, dx, dy);
+    if (!sameBox(next, g.box)) g.moved = true;
+    setBox(g.id, next);
   }
-  function onDrawEnd(e: PointerEvent<HTMLDivElement>) {
-    const box = dragBox(e);
-    drawStart.current = null;
+  function onPointerUp(e: PointerEvent<HTMLDivElement>) {
+    const g = gesture.current;
+    gesture.current = null;
+    if (!g) return;
+    if (g.kind === 'edit') {
+      if (g.moved) checkpoint(g.before);
+      return;
+    }
     setDraft(null);
-    if (!box || box[2] - box[0] <= 0.005 || box[3] - box[1] <= 0.005) return;
+    if (!g.dragging) return setFocus(null); // click on empty space: deselect
+    const box = drawBox(g, pointAt(e));
+    if (box[2] - box[0] <= 0.005 || box[3] - box[1] <= 0.005) return; // too thin to be meant
+    checkpoint();
     const id = `manual_${Date.now()}`;
     setManual((m) => [...m, {
       id, category: 'other', title: `Your region ${m.length + 1}`, description: 'An area you marked by hand.', mayReveal: '', largeArea: false,
       severity: 'high', confidence: 'high', bbox: box, recommendation: 'Black out this area.',
     }]);
     setSelected((s) => new Set(s).add(id));
+    setFocus(id);
+  }
+  function onPointerCancel() {
+    const g = gesture.current;
+    gesture.current = null;
+    setDraft(null);
+    if (g?.kind === 'edit' && g.moved) setBox(g.id, g.box); // interrupted (e.g. a system gesture): put the box back
   }
 
   function onDrop(e: DragEvent) {
@@ -288,21 +442,25 @@ export default function App() {
                 {canDraw && (
                   <figcaption className="flex items-baseline justify-between pb-2 text-[14px]">
                     <span className="font-semibold">Original</span>
-                    <span className="font-narrow text-graphite">Drag to mark something the AI missed</span>
+                    <span className="font-narrow text-graphite">Drag a box to move it, or drag empty space to add a region</span>
                   </figcaption>
                 )}
                 <div className="flex justify-center rounded-[8px] bg-lightbox">
                   {/* Wrapper has the image's exact displayed size (no letterboxing), so overlay percentages stay aligned on resize. */}
                   <div
-                    className={`relative touch-none overflow-hidden ${canDraw ? 'cursor-crosshair' : ''}`}
+                    // Touch: vertical swipes over the photo still scroll the page; boxes themselves are touch-none so they drag.
+                    className={`relative touch-pan-y touch-pinch-zoom select-none overflow-hidden ${canDraw ? 'cursor-crosshair' : ''}`}
                     style={imageBox}
-                    onPointerDown={onDrawStart}
-                    onPointerMove={onDrawMove}
-                    onPointerUp={onDrawEnd}
-                    onPointerCancel={() => { drawStart.current = null; setDraft(null); }}
+                    onPointerDown={onPointerDown}
+                    onPointerMove={onPointerMove}
+                    onPointerUp={onPointerUp}
+                    onPointerCancel={onPointerCancel}
                   >
                     <img src={image.url} alt="Original photo" className="block size-full select-none" draggable={false} />
-                    <RiskOverlay risks={risks} selected={selected} active={active} onToggle={toggle} onActivate={setActive} />
+                    <RiskOverlay
+                      risks={risks} selected={selected} active={active} focus={focus} edited={edited}
+                      onToggle={toggle} onActivate={setActive} onFocus={focusFinding} onKey={onBoxKey} onDetails={viewDetails}
+                    />
                     {draft && (
                       <div
                         className="pointer-events-none absolute rounded-[3px] border-2 border-dashed border-marker bg-ink/40"
@@ -337,6 +495,7 @@ export default function App() {
               <div className="mt-5 flex flex-wrap items-center gap-x-3 gap-y-3 border-t border-rule pt-5">
                 <button onClick={() => setSelected(new Set(risks.map((r) => r.id)))} className={btnOutline}>Redact all</button>
                 <button onClick={resetRedactions} className={btnQuiet}>Reset redactions</button>
+                <button onClick={undo} disabled={history.length === 0} className={btnQuiet} title="Undo (Ctrl+Z / ⌘Z)">Undo</button>
                 <label className="font-narrow ml-1 flex items-center gap-2 text-[13px] text-graphite">
                   Padding
                   <input
@@ -346,6 +505,37 @@ export default function App() {
                   />
                   <span className="w-9 tabular-nums text-ink">{(padding * 100).toFixed(1)}%</span>
                 </label>
+
+                <div className="flex w-full flex-wrap items-center gap-x-4 gap-y-2">
+                  <div role="radiogroup" aria-label="Default redaction method" className="flex rounded-[8px] border border-rule p-0.5">
+                    {METHOD_IDS.map((m) => (
+                      <button
+                        key={m}
+                        role="radio"
+                        aria-checked={defaultMethod === m}
+                        onClick={() => setDefaultMethod(m)}
+                        className={`rounded-[6px] px-3 py-1.5 text-[14px] transition-colors ${defaultMethod === m ? 'bg-ink text-paper' : 'hover:bg-lightbox'}`}
+                      >
+                        {METHODS[m].label}
+                      </button>
+                    ))}
+                  </div>
+                  {(['blur', 'pixelate'] as const).filter(usesMethod).map((m) => (
+                    <label key={m} className="font-narrow flex items-center gap-2 text-[13px] text-graphite">
+                      {m === 'blur' ? 'Blur strength' : 'Pixel size'}
+                      <input
+                        type="range" min={1} max={10} step={1} value={strength[m]}
+                        onChange={(e) => setStrength((s) => ({ ...s, [m]: Number(e.target.value) }))}
+                        className="w-24 accent-ink"
+                      />
+                      <span className="w-5 tabular-nums text-ink">{strength[m]}</span>
+                    </label>
+                  ))}
+                  <p className="font-narrow w-full text-[13px] text-graphite">
+                    Default method for findings you haven’t changed. High-risk findings stay blacked out unless you change them one by one.
+                  </p>
+                </div>
+
                 <span className="flex w-full items-center gap-2 sm:ml-auto sm:w-auto">
                   <select
                     value={format}
@@ -361,10 +551,20 @@ export default function App() {
                   </button>
                 </span>
                 <p className="font-narrow w-full text-[13px] text-graphite" aria-live="polite">
-                  {redactBoxes.length === 0
+                  {redactions.length === 0
                     ? 'Nothing is selected, so the download won’t hide anything. Original metadata is still removed.'
-                    : `${redactBoxes.length} ${redactBoxes.length === 1 ? 'area is' : 'areas are'} blacked out in the downloaded pixels. Location, time and camera details from the original are removed.`}
+                    : `${redactions.length} ${redactions.length === 1 ? 'area is' : 'areas are'} redacted in the downloaded pixels. Location, time and camera details from the original are removed.`}
+                  {(usesMethod('blur') || usesMethod('pixelate')) &&
+                    ' Blur and pixelation hide detail but can’t guarantee it can’t be recovered; use Blackout for anything sensitive.'}
                 </p>
+                {weakOnHighRisk > 0 && (
+                  <p role="alert" className="w-full border-l-4 border-alert pl-3 text-[14px]">
+                    <span className="font-semibold text-alert">
+                      {weakOnHighRisk} high-risk {weakOnHighRisk === 1 ? 'finding uses' : 'findings use'} blur or pixelation.
+                    </span>{' '}
+                    Text and faces can sometimes be recovered from these. Blackout is recommended.
+                  </p>
+                )}
               </div>
             )}
           </section>
@@ -391,7 +591,7 @@ export default function App() {
               <p className="text-[15px] leading-relaxed text-graphite">
                 Nothing checked yet. Agree below and run the analysis to see what this photo gives away.
               </p>
-            ) : risks.length === 0 ? (
+            ) : risks.length === 0 && dismissed.size === 0 ? (
               <div className="border-l-4 border-ink pl-3">
                 <p className="text-[15px] font-semibold">No privacy risks found</p>
                 <p className="mt-1 text-[14px] leading-relaxed text-graphite">
@@ -418,9 +618,26 @@ export default function App() {
                     </button>
                   </span>
                 </div>
-                <div className="-mx-1 max-h-[52vh] overflow-y-auto px-1">
-                  <FindingList risks={risks} selected={selected} active={active} onToggle={toggle} onActivate={setActive} />
+                <div data-findings-scroll className="-mx-1 max-h-[52vh] overflow-y-auto px-1">
+                  <FindingList
+                    risks={risks} selected={selected} active={active} focus={focus} edited={edited}
+                    onToggle={toggle} onActivate={setActive} onFocus={focusFinding}
+                    methodFor={methodFor} onMethod={(id, m) => setMethodOverrides((o) => ({ ...o, [id]: m }))}
+                    onResetBox={resetBox} onRemove={removeFinding}
+                    onRename={(id, title) => setManual((m) => m.map((r) => (r.id === id ? { ...r, title } : r)))}
+                  />
                 </div>
+                {dismissed.size > 0 && (
+                  <p className="font-narrow mt-3 text-[13px] text-graphite">
+                    {dismissed.size} dismissed {dismissed.size === 1 ? 'finding is' : 'findings are'} hidden and won’t be redacted.{' '}
+                    <button
+                      onClick={() => { checkpoint(); setDismissed(new Set()); }}
+                      className="text-ink underline decoration-rule underline-offset-2 hover:decoration-ink"
+                    >
+                      Restore
+                    </button>
+                  </p>
+                )}
                 <p className="font-narrow mt-3 text-[13px] leading-relaxed text-graphite">
                   Low-risk clues and very large boxes start unselected. Boxes are approximate and the list may be incomplete. Dashed boxes are uncertain.
                 </p>
