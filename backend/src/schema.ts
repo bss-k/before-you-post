@@ -1,7 +1,10 @@
 import { z } from 'zod';
 
 export const CATEGORIES = [
-  'identity', 'location', 'financial', 'credential', 'communication', 'vehicle', 'face', 'other',
+  'identity', 'contact', 'financial', 'credential', 'vehicle',
+  'affiliation', 'location', 'activity',
+  'screen', 'document', 'reflection',
+  'face', 'distinctive_feature', 'other',
 ] as const;
 
 const level = z.enum(['low', 'medium', 'high']);
@@ -11,9 +14,10 @@ export const AiRisk = z.object({
   id: z.string(),
   category: z.enum(CATEGORIES),
   title: z.string(),
-  description: z.string(),
-  severity: level,
-  confidence: level.describe('high = clearly visible; medium/low = partially visible or inferred'),
+  description: z.string().describe('Only what is directly visible, without values or conclusions'),
+  mayReveal: z.string().describe('What it could imply, phrased as a possibility, never as fact'),
+  severity: level.describe('Privacy impact if posted'),
+  confidence: level.describe('How sure the item is really there: high = clearly visible; medium = partial or small; low = faint or unclear'),
   bbox: z.array(z.number()).describe('[left, top, right, bottom], normalized 0-1, origin top-left'),
   recommendation: z.string(),
 });
@@ -21,14 +25,32 @@ export const AiOutput = z.object({ risks: z.array(AiRisk) });
 
 const unit = z.number().min(0).max(1);
 
+/**
+ * Repairs common model slips (slight overshoot past the edge, swapped corners) so a real detection
+ * isn't thrown away over a coordinate mistake. Anything still invalid fails Risk validation.
+ */
+export function normalizeBbox(bbox: number[]): number[] {
+  if (bbox.length !== 4 || !bbox.every(Number.isFinite)) return bbox;
+  const [a, b, c, d] = bbox.map((v) => Math.min(1, Math.max(0, v)));
+  return [Math.min(a, c), Math.min(b, d), Math.max(a, c), Math.max(b, d)];
+}
+
 /** What the API actually returns: bbox must be 4 ordered coordinates in [0, 1]. */
 export const Risk = AiRisk.extend({
   bbox: z.tuple([unit, unit, unit, unit])
     .refine(([l, t, r, b]) => l < r && t < b, 'bbox must satisfy left < right and top < bottom'),
 });
-export const AnalyzeResponse = z.object({ risks: z.array(Risk) });
+/** Boxes above this share of the image are returned for review instead of being trusted. */
+export const LARGE_AREA = 0.35;
+/** A low-severity box this large is a whole-scene impression, not something redaction can act on. */
+export const SCENE_AREA = 0.9;
+
+/** A validated risk plus server-side review flags; this is what the frontend receives. */
+export const Finding = Risk.extend({ largeArea: z.boolean() });
+export const AnalyzeResponse = z.object({ risks: z.array(Finding) });
 
 export type Risk = z.infer<typeof Risk>;
+export type Finding = z.infer<typeof Finding>;
 export type AnalyzeResponse = z.infer<typeof AnalyzeResponse>;
 
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;

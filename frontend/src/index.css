@@ -1,1 +1,71 @@
 @import "tailwindcss";
+@import "@fontsource-variable/archivo/wdth.css";
+
+@theme {
+  --font-sans: "Archivo Variable", ui-sans-serif, system-ui, sans-serif;
+
+  --color-lightbox: #e8ebee;
+  --color-paper: #ffffff;
+  --color-ink: #000000;
+  --color-graphite: #575d66;
+  --color-rule: #cdd2d8;
+  --color-marker: #ffd23f;
+  --color-alert: #d92d20;
+
+  --animate-redact: redact 700ms cubic-bezier(0.7, 0, 0.2, 1) both;
+  --animate-scan: scan 1.8s ease-in-out infinite alternate;
+  --animate-draw: draw 420ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+@keyframes redact {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
+}
+@keyframes ink-to-paper {
+  to { color: var(--color-paper); }
+}
+@keyframes scan {
+  from { top: 0%; }
+  to { top: 100%; }
+}
+@keyframes draw {
+  from { opacity: 0; transform: scale(1.08); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@layer base {
+  body {
+    @apply bg-lightbox text-ink antialiased;
+    font-stretch: 100%;
+  }
+  :focus-visible {
+    outline: 3px solid var(--color-ink);
+    outline-offset: 2px;
+  }
+}
+
+@utility font-wide {
+  font-stretch: 125%;
+}
+@utility font-narrow {
+  font-stretch: 87%;
+}
+
+/* Redaction fill on a selected box sweeps in from the left instead of popping. */
+@utility redact-fill {
+  background-image: linear-gradient(rgb(0 0 0 / 0.5), rgb(0 0 0 / 0.5));
+  background-repeat: no-repeat;
+  background-size: 0% 100%;
+  transition: background-size 320ms cubic-bezier(0.7, 0, 0.2, 1);
+  &[aria-pressed="true"] {
+    background-size: 100% 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+  }
+}

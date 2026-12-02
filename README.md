@@ -16,7 +16,7 @@ npm run dev
 
 Open http://localhost:5173. The header shows **Backend connected** when the API is reachable.
 
-Try it with [samples/fictional-desk.png](samples/fictional-desk.png). Every detail in it is made up.
+Try it with [samples/fictional-desk.png](samples/fictional-desk.png) (obvious risks) or [samples/fictional-office.png](samples/fictional-office.png) (obvious risks plus subtle clues: logos, signage, a reflection, a tattoo, event items), or [samples/fictional-living-room.png](samples/fictional-living-room.png) (a few specific clues among generic furniture that should not be flagged). Every detail in them is made up.
 
 ### Environment variables (`backend/.env`)
 
@@ -24,6 +24,7 @@ Try it with [samples/fictional-desk.png](samples/fictional-desk.png). Every deta
 |---|---|---|---|
 | `OPENAI_API_KEY` | yes, for analysis | — | OpenAI key. Without it the server still starts, and `/api/analyze` returns 503. |
 | `OPENAI_MODEL` | no | `gpt-5.5` | Any OpenAI model that accepts images and supports structured outputs. |
+| `OPENAI_REASONING_EFFORT` | no | `low` | `low`, `medium` or `high`. Low took ~13 s per photo in testing; the default effort took ~55 s and can hit the 50 s timeout. Leave it empty for models without reasoning (e.g. `gpt-4.1`). |
 | `PORT` | no | `8787` | Backend port. The Vite proxy expects 8787. |
 
 `.env` files are git-ignored; only `.env.example` is committed.
@@ -63,6 +64,8 @@ samples/   test image with fictional details
 5. The browser draws the boxes and lets the user select findings or draw their own regions.
 6. The browser paints opaque black rectangles onto a full-resolution canvas and exports a newly encoded PNG or JPEG.
 
+**What the detector looks for:** the model is tuned to find meaningful risks without asking for unnecessary redaction. It flags only elements with specific, distinguishable information (readable text, recognisable logos, unique landmarks, faces) and skips generic furniture, plain clothing, plants, walls and scenery. Boxes target the revealing part itself (the logo, not the shirt; the plate, not the car), and the model checks each finding for what it reveals and whether a smaller box would do. Categories: identity, contact details, financial, credentials, vehicles, affiliations (logos, uniforms, lanyards), location clues (signs, storefronts, transit, landmarks), activities and events (tickets, wristbands, travel documents, schedules), screens, documents, reflections, faces and distinctive features (tattoos, monograms). It checks the image in two passes, the second one sweeping corners, background, clothing and reflections. It reports one finding per object and a separate finding for each repeated logo. Severity (privacy impact) is kept separate from confidence (how sure it is that the item is there). Each finding says what is visible and, separately, what it *could* reveal, worded as a possibility. High and medium findings start selected. Low ones are listed for review but not selected. The server also checks every box: boxes over 35% of the image are flagged "Large area, check before redacting" and start unselected, and low-severity boxes covering at least 90% of the image (whole-scene impressions) are dropped.
+
 **Security properties:**
 - The OpenAI key exists only in the backend. Nothing in the frontend build references it.
 - Photos are not saved anywhere. Request logging is off, and errors log only the HTTP status and error type.
@@ -74,6 +77,8 @@ samples/   test image with fictional details
 ## Known limitations
 
 - **The AI can miss things, and its boxes are approximate.** Always review the result. Padding (default 1%) and hand-drawn regions help cover the gaps.
+- Boxes for small items (logos, tattoos) can be off by about their own width; the AI finds them but places them less precisely. Check the before/after view and draw your own region where needed.
+- Results vary between runs. The detector found nearly all of the 17 planted clues in the staged office scene. Repeated logos on one object are sometimes boxed as one strip instead of separately.
 - The AI sees a copy capped at 2048 px, so very small text in large photos may be missed.
 - JPEG and PNG only. **HEIC (the iPhone default) is not supported**, so convert or export as JPEG first. Limits: 10 MB per file and 50 megapixels.
 - The photo's metadata is removed but not shown to the user (no exifr report yet).
